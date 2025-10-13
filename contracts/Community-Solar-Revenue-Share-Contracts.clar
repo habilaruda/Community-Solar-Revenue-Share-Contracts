@@ -7,6 +7,11 @@
 (define-constant err-project-not-active (err u105))
 (define-constant err-already-distributed (err u106))
 
+(define-constant err-cannot-transfer-to-self (err u107))
+(define-constant err-invalid-recipient (err u108))
+
+(define-data-var transfer-count uint u0)
+
 (define-data-var total-shares uint u0)
 (define-data-var share-price uint u1000000)
 (define-data-var project-active bool true)
@@ -140,4 +145,48 @@
    active: (var-get project-active),
    contract-balance: (stx-get-balance (as-contract tx-sender))})
 
-   
+
+(define-map transfer-history 
+  uint 
+  {
+    from: principal,
+    to: principal,
+    amount: uint,
+    block-height: uint,
+    timestamp: uint
+  })
+
+(define-map shareholder-transfer-count principal uint)
+
+(define-read-only (get-transfer-history (transfer-id uint))
+  (map-get? transfer-history transfer-id))
+
+(define-read-only (get-total-transfers)
+  (var-get transfer-count))
+
+(define-read-only (get-shareholder-transfer-count (shareholder principal))
+  (default-to u0 (map-get? shareholder-transfer-count shareholder)))
+
+(define-public (transfer-shares (recipient principal) (num-shares uint))
+  (let ((sender-balance (get-shareholder-balance tx-sender))
+        (recipient-balance (get-shareholder-balance recipient))
+        (current-transfer-id (var-get transfer-count)))
+    (asserts! (var-get project-active) err-project-not-active)
+    (asserts! (> num-shares u0) err-zero-amount)
+    (asserts! (>= sender-balance num-shares) err-insufficient-shares)
+    (asserts! (not (is-eq tx-sender recipient)) err-cannot-transfer-to-self)
+    (asserts! (not (is-eq recipient contract-owner)) err-invalid-recipient)
+    (map-set shareholders tx-sender (- sender-balance num-shares))
+    (map-set shareholders recipient (+ recipient-balance num-shares))
+    (map-set transfer-history current-transfer-id
+      {
+        from: tx-sender,
+        to: recipient,
+        amount: num-shares,
+        block-height: stacks-block-height,
+        timestamp: stacks-block-height
+      })
+    (map-set shareholder-transfer-count tx-sender 
+      (+ (get-shareholder-transfer-count tx-sender) u1))
+    (var-set transfer-count (+ current-transfer-id u1))
+    (ok num-shares)))
