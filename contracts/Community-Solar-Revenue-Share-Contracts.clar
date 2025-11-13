@@ -10,6 +10,16 @@
 (define-constant err-cannot-transfer-to-self (err u107))
 (define-constant err-invalid-recipient (err u108))
 
+(define-constant vesting-3-months u4320)
+(define-constant vesting-6-months u8640)
+(define-constant vesting-12-months u17280)
+(define-constant multiplier-3-months u110)
+(define-constant multiplier-6-months u125)
+(define-constant multiplier-12-months u150)
+(define-constant err-vesting-active (err u109))
+(define-constant err-vesting-not-complete (err u110))
+(define-constant err-invalid-vesting-period (err u111))
+
 (define-data-var transfer-count uint u0)
 
 (define-data-var total-shares uint u0)
@@ -190,3 +200,61 @@
       (+ (get-shareholder-transfer-count tx-sender) u1))
     (var-set transfer-count (+ current-transfer-id u1))
     (ok num-shares)))
+
+
+(define-map vesting-positions 
+  principal 
+  {shares: uint, unlock-height: uint, multiplier: uint})
+
+(define-read-only (get-vesting-position (shareholder principal))
+  (map-get? vesting-positions shareholder))
+
+(define-read-only (is-vesting-complete (shareholder principal))
+  (match (map-get? vesting-positions shareholder)
+    position (>= stacks-block-height (get unlock-height position))
+    true))
+
+(define-read-only (get-boosted-claimable (shareholder principal))
+  (let ((base-claimable (get-claimable-amount shareholder)))
+    (match (map-get? vesting-positions shareholder)
+      position (/ (* base-claimable (get multiplier position)) u100)
+      base-claimable)))
+
+(define-public (vest-shares (num-shares uint) (period uint))
+  (let ((current-balance (get-shareholder-balance tx-sender))
+        (unlock-height (+ stacks-block-height 
+          (if (is-eq period u3) vesting-3-months
+          (if (is-eq period u6) vesting-6-months
+          (if (is-eq period u12) vesting-12-months u0)))))
+        (multiplier (if (is-eq period u3) multiplier-3-months
+                    (if (is-eq period u6) multiplier-6-months
+                    (if (is-eq period u12) multiplier-12-months u0)))))
+    (asserts! (>= current-balance num-shares) err-insufficient-shares)
+    (asserts! (> num-shares u0) err-zero-amount)
+    (asserts! (> unlock-height stacks-block-height) err-invalid-vesting-period)
+    (asserts! (is-none (map-get? vesting-positions tx-sender)) err-vesting-active)
+    (map-set shareholders tx-sender (- current-balance num-shares))
+    (map-set vesting-positions tx-sender 
+      {shares: num-shares, unlock-height: unlock-height, multiplier: multiplier})
+    (ok {shares: num-shares, unlock-height: unlock-height, multiplier: multiplier})))
+
+(define-public (unlock-vested-shares)
+  (match (map-get? vesting-positions tx-sender)
+    position (let ((current-balance (get-shareholder-balance tx-sender))
+                   (vested-shares (get shares position)))
+              (asserts! (>= stacks-block-height (get unlock-height position)) 
+                err-vesting-not-complete)
+              (map-delete vesting-positions tx-sender)
+              (map-set shareholders tx-sender (+ current-balance vested-shares))
+              (ok vested-shares))
+    err-not-found))
+
+(define-public (claim-boosted-revenue)
+  (let ((boosted-amount (get-boosted-claimable tx-sender)))
+    (asserts! (> boosted-amount u0) err-zero-amount)
+    (asserts! (var-get project-active) err-project-not-active)
+    (asserts! (is-some (map-get? vesting-positions tx-sender)) err-not-found)
+    (try! (as-contract (stx-transfer? boosted-amount tx-sender contract-owner)))
+    (map-set shareholder-claims tx-sender 
+      (+ (default-to u0 (map-get? shareholder-claims tx-sender)) boosted-amount))
+    (ok boosted-amount)))
